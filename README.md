@@ -6,9 +6,11 @@ in Elixir.
 Hive implements the append-only log concept pioneered by the Hypercore team at
 Holepunch — a signed, Merkle-verified, replicatable log identified by an
 Ed25519 public key — built natively on hiveswarm's crypto, transports, and
-Kademlia DHT. It is a conceptual sibling of Hypercore, not a wire- or
-storage-compatible port: Hive speaks its own binary protocol over hiveswarm
-transports, just as Hypercore pairs with Hyperswarm.
+Kademlia DHT. It is not a port of Hypercore: Hive speaks its own binary
+protocol over hiveswarm transports and keeps its own storage format. Its
+Merkle tree, keys, and signatures, however, are byte-for-byte compatible with
+Hypercore 11, so a Hive log and a Hypercore verify each other's data — see
+[Hypercore Compatibility](#hypercore-compatibility).
 
 ## Features
 
@@ -17,6 +19,9 @@ transports, just as Hypercore pairs with Hyperswarm.
   verify every block
 - **Merkle-verified replication** — blocks travel with flat-tree Merkle proofs;
   readers verify against the signed head before persisting anything
+- **Hypercore-compatible crypto** — BLAKE2b Merkle tree, Hypercore 11
+  manifest-v1 keys, discovery keys, and head signatures; a stock Hypercore
+  accepts Hive proofs and Hive accepts Hypercore proofs (`examples/hypercore`)
 - **Durable storage** — per-log directory with append-only data/index files,
   fsync-before-head ordering, atomic head replacement, crash recovery by
   truncating to the last signed head
@@ -44,7 +49,8 @@ Hive.Application (Supervisor)
 | `Hive` | Facade: `create/2`, `open/1`, `reader/2`, `append/2`, `get/2`, `length/1`, `head_length/1`, `info/1`, `public_key/1`, `discovery_key/1`, `whereis/1`, `replicate/3,4`, `close/1`, `announce/1`, `unannounce/1`, `lookup/1`, `connect/1` |
 | `Hive.Core` | Per-log GenServer: appends, verified inserts, head adoption (sole signature verifier), session head pushes |
 | `Hive.FlatTree` | Flat-tree index arithmetic (depth/offset/index/parent/sibling/children/spans/full_roots) |
-| `Hive.MerkleTree` | Leaf/parent/root hashing, proof generation and verification, head signing |
+| `Hive.MerkleTree` | Hypercore-compatible leaf/parent/root hashing, keys, proof generation and verification, head signing |
+| `Hive.Blake2b` | 32-byte keyed BLAKE2b, equal to libsodium `crypto_generichash` (pure Elixir) |
 | `Hive.Storage` | Per-log directory: `data`, `index`, `tree`, `head`, `key.pub`, `key.secret` |
 | `Hive.Protocol` | Binary codec: OPEN, HEAD, REQUEST, DATA, ERROR |
 | `Hive.Replication` | Symmetric session loop: sync, retry, live head updates |
@@ -84,14 +90,22 @@ Replication without the DHT (direct endpoint):
 ```
 
 ## How Verification Works
+`H` is 32-byte BLAKE2b (`Hive.Blake2b`) and integers are little-endian,
+exactly as in Hypercore 11 (`hypercore-crypto`, `hypercore/lib/caps.js`).
+
 
 - Block `i` hashes to leaf `2i` of a flat tree:
-  `leaf = H(<<0x00, byte_size(block)::64, block>>)`,
-  `parent = H(<<0x01, left::32-bytes, right::32-bytes>>)` (SHA-256 via
-  `Hiveswarm.Crypto`).
-- A log of length `n` has `root_hash = H(<<0x02, n::64>> <> roots)` over its
-  full-subtree roots, and the writer signs
-  `<<"hive-head-v1", n::64, root_hash>>` with the log's Ed25519 secret key.
+  `leaf = H(<<0x00, size::64, block>>)`. Every node also carries `size`, the
+  byte length of all blocks under it:
+  `parent = H(<<0x01, (left_size + right_size)::64, left::32-bytes, right::32-bytes>>)`.
+- A log of length `n` has
+  `root_hash = H(<<0x02>> <> for each full root: <<hash::32-bytes, index::64, size::64>>)`.
+- The log's Hypercore key is the hash of Hypercore's default manifest v1 for
+  the writer's Ed25519 public key (`Hive.MerkleTree.key/1`); the discovery key
+  is `H("hypercore")` keyed with that key (`Hive.MerkleTree.discovery_key/1`).
+- The writer signs Hypercore's `treeSignable`,
+  `<<TREE::32-bytes, key::32-bytes, root_hash::32-bytes, n::64, 0::64>>`
+  (fork is always 0), with the log's Ed25519 secret key.
 - Replicated blocks arrive with their sibling path and other-root hashes;
   `Hive.Core` verifies the head signature and the proof before anything is
   persisted. Because the tree is append-only, proofs remain valid under every
@@ -101,8 +115,8 @@ Replication without the DHT (direct endpoint):
 
 One directory per log: `key.pub` (32 B), `key.secret` (32 B, writers only,
 mode 0600), `data` (concatenated blocks), `index` (12 B per block:
-offset u64 + length u32), `tree` (32 B Merkle node records at
-`flat_index * 32`), `head` (104 B: length u64 + root hash + signature,
+offset u64 + length u32), `tree` (40 B Merkle node records, size u64 + hash,
+at `flat_index * 40`), `head` (104 B: length u64 + root hash + signature,
 replaced atomically via temp file + rename after data/index/tree are fsynced).
 On open, anything beyond the signed head is truncated (crash recovery).
 
@@ -110,11 +124,101 @@ On open, anything beyond the signed head is truncated (crash recovery).
 
 Envelope `<<1::8, type::8, payload::binary>>`, one message per transport frame:
 OPEN (0x01, discovery key), HEAD (0x02, optional signed head), REQUEST (0x03,
-block index), DATA (0x04, block + proof nodes), ERROR (0x05, code + message;
+block index), DATA (0x04, block + proof nodes, each `flat_index u64, size u64,
+hash`), ERROR (0x05, code + message;
 400/404/416). Sessions are symmetric after the OPEN/HEAD handshake: either
 side may request, serve, or push heads. Frames over 2 MiB are rejected
 (inbound also at the socket level via `packet_size`); blocks are capped at
 1 MiB. Replication sessions — inbound and outbound combined — run under a
+
+## Hypercore Compatibility
+
+Hive's tree, keys, and signatures match Hypercore 11 (manifest v1, one
+Ed25519 signer). A Hive log and a Hypercore with the same key pair and the same
+blocks have the same key, discovery key, root hash, and signatures.
+`test/hive/hypercore_compat_test.exs` pins this against values produced by
+`hypercore@11.40.5`.
+
+| Layer | Hive | Hypercore |
+|-------|------|-----------|
+| Tree, key, discovery key, signed bytes | same | same |
+| Proof for one block | sibling path, then the other full roots | `block.nodes`, then `upgrade.nodes` (same nodes, same order) |
+| Signature encoding | raw 64-byte Ed25519 | one-signer multisig: `<<1, 0>> <> sig <> <<0, 0>>` |
+| Wire protocol | Hive OPEN/HEAD/REQUEST/DATA | protomux `hypercore/alpha` over Noise |
+| Network | hiveswarm (Kademlia over TCP) | Hyperswarm / HyperDHT (UDX over UDP) |
+| Storage | Hive files (above) | hypercore-storage |
+
+Because the cryptography is shared, a bridge only translates the wire format.
+It never needs the writer's secret key, and readers on either side verify every
+block against the original writer's key. The bridge uses Hypercore's public
+`core.proof()` and `core.applyProof()`.
+
+### Example: Hive ⇄ Hypercore bridge
+
+`examples/hypercore/` has a Node.js bridge (`bridge.js`, stock
+`hypercore@11.40.5`) and an Elixir driver (`demo.exs`). It runs locally over
+plain TCP:
+
+```bash
+(cd examples/hypercore && npm install)
+mix run --no-start examples/hypercore/demo.exs
+```
+
+```
+== Hive writer -> Hypercore ==
+hive key:       770e2806a2592cebd58ae1183319446f366015133f031ba64b28fa28a68f84bd
+hypercore key:  770e2806a2592cebd58ae1183319446f366015133f031ba64b28fa28a68f84bd
+hypercore verified 3 blocks from hive
+hypercore peer block 0: hello
+hypercore peer block 1: from
+hypercore peer block 2: hive
+
+== Hypercore writer -> Hive reader ==
+hypercore key:  c4bab4c66b0104b4259f478243465951e9ce7f832e1bb1956a3ce9e4edba04d5
+hive reader block 0: hello
+hive reader block 1: from
+hive reader block 2: hypercore
+```
+
+1. **Hive → Hypercore** (`bridge.js pull`): the bridge opens a stock Hypercore
+   with `Hypercore.key(hivePublicKey)`, requests each block from the Hive
+   replication listener, and applies it with `core.applyProof()`. The first
+   proof carries the upgrade: the other full roots, the wrapped signature, and
+   the manifest. A second Hypercore that knows only the key then replicates
+   from it over the normal Hypercore protocol.
+2. **Hypercore → Hive** (`bridge.js serve`): the bridge creates an ordinary
+   Hypercore writer and serves it over the Hive protocol. Each DATA frame comes
+   from `core.proof({ block, upgrade: { start: 0, length } })`. `Hive.reader/2`
+   with the Hypercore's signer public key replicates and verifies it like any
+   Hive log.
+
+Using it from your own code:
+
+```elixir
+# The Hypercore identity of a Hive log: give this key to Hypercore peers.
+{:ok, log} = Hive.create("/var/data/my-log")
+hypercore_key = Hive.MerkleTree.key(Hive.public_key(log))
+
+# Read a Hypercore through a bridge. Pass the signer's Ed25519 public key
+# (core.manifest.signers[0].publicKey), not the Hypercore key.
+{:ok, reader} = Hive.reader(signer_public_key, "/var/data/replica")
+
+{:ok, _session} =
+  Hive.replicate(reader, "127.0.0.1", bridge_port, transport: Hiveswarm.Transport.TcpPlain)
+```
+
+Limits:
+
+- Only Hypercore's default manifest v1: one Ed25519 signer, no patches, no
+  prologue. Multisig, legacy compat-mode cores, block encryption, and truncated
+  (forked) Hypercores are not supported.
+- `Hive.reader/2` needs the signer's public key. A Hypercore key alone (a
+  manifest hash) is not enough, because Hive does not fetch manifests.
+- Hive does not speak Hypercore's wire protocol or join Hyperswarm; the bridge
+  is the connection point. The example bridge uses plain TCP and is for local
+  use.
+- `Hive.Blake2b` is pure Elixir: about 100 µs per single-block hash on OTP 28,
+  much slower than a native hash.
 supervisor capped at 256 concurrent sessions.
 
 ## Configuration

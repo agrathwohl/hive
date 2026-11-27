@@ -8,7 +8,7 @@ defmodule Hive.Storage do
   - `key.secret` — 32-byte Ed25519 seed (writers only; mode 0600)
   - `data`       — concatenated raw block bytes
   - `index`      — 12 bytes per block: `<<offset::64, len::32>>`
-  - `tree`       — 32 bytes per node at `flat_index * 32` (sparse; pwrite/pread)
+  - `tree`       — 40 bytes per node at `flat_index * 40`: `<<size::64, hash::32B>>` (sparse; pwrite/pread)
   - `head`       — 104 bytes: `<<length::64, root_hash::32B, signature::64B>>`
 
   All file I/O uses `:file` in raw binary mode for direct OS calls.
@@ -19,8 +19,8 @@ defmodule Hive.Storage do
   # 12 bytes: <<offset::64, len::32>>
   @index_record_size 12
 
-  # 32 bytes per node slot
-  @tree_record_size 32
+  # 40 bytes per node slot: <<size::64, hash::32B>>
+  @tree_record_size 40
 
   # 104 bytes: <<length::64, root_hash::32B, sig::64B>>
 
@@ -112,13 +112,19 @@ defmodule Hive.Storage do
   Write order (crash-safe — do not reorder):
   1. Append block bytes to `data`.
   2. Append 12-byte index record.
-  3. Pwrite each `{flat_index, hash}` node into `tree`.
+  3. Pwrite each `{flat_index, size, hash}` node into `tree`.
   4. fsync data, index, tree.
   5. Atomic head replace: write `head.tmp`, fsync, rename to `head`.
 
   Returns `{:ok, updated_storage}`.
   """
-  @spec append_block(t(), non_neg_integer(), binary(), [{non_neg_integer(), binary()}], head()) ::
+  @spec append_block(
+          t(),
+          non_neg_integer(),
+          binary(),
+          [{non_neg_integer(), non_neg_integer(), binary()}],
+          head()
+        ) ::
           {:ok, t()} | {:error, term()}
   def append_block(%__MODULE__{block_count: bc} = st, index, _block, _nodes, _head)
       when index != bc do
@@ -140,8 +146,9 @@ defmodule Hive.Storage do
     :ok = :file.write(st.data_fd, block)
     :ok = :file.write(st.index_fd, index_record)
 
-    Enum.each(nodes, fn {flat_index, hash} ->
-      :ok = :file.pwrite(st.tree_fd, flat_index * @tree_record_size, hash)
+    Enum.each(nodes, fn {flat_index, size, hash} ->
+      :ok =
+        :file.pwrite(st.tree_fd, flat_index * @tree_record_size, <<size::64, hash::binary-32>>)
     end)
 
     # fsync data, index, tree before touching head — crash between here and
@@ -186,18 +193,19 @@ defmodule Hive.Storage do
   end
 
   @doc """
-  Read the 32-byte hash stored at `flat_index` in the tree file.
+  Read the `{size, hash}` node stored at `flat_index` in the tree file.
 
   Returns `{:error, :missing}` when the slot has never been written
   (read past EOF) or contains an all-zero record.
   """
-  @spec get_node(t(), non_neg_integer()) :: {:ok, <<_::256>>} | {:error, :missing}
+  @spec get_node(t(), non_neg_integer()) ::
+          {:ok, {non_neg_integer(), <<_::256>>}} | {:error, :missing}
   def get_node(%__MODULE__{} = st, flat_index) do
     offset = flat_index * @tree_record_size
 
     case :file.pread(st.tree_fd, offset, @tree_record_size) do
-      {:ok, <<0::256>>} -> {:error, :missing}
-      {:ok, hash} when byte_size(hash) == @tree_record_size -> {:ok, hash}
+      {:ok, <<0::320>>} -> {:error, :missing}
+      {:ok, <<size::64, hash::binary-32>>} -> {:ok, {size, hash}}
       _ -> {:error, :missing}
     end
   end

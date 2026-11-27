@@ -23,7 +23,7 @@ defmodule Hive do
         kp -> kp
       end
 
-    discovery_key = Hiveswarm.Crypto.hash("hive-discovery" <> key_pair.public_key)
+    discovery_key = Hive.MerkleTree.discovery_key(key_pair.public_key)
     opts_with_kp = Keyword.put(opts, :key_pair, key_pair)
 
     DynamicSupervisor.start_child(
@@ -36,7 +36,7 @@ defmodule Hive do
   @spec open(Path.t()) :: {:ok, pid()} | {:error, term()}
   def open(path) do
     with {:ok, pub_key} <- File.read(Path.join(path, "key.pub")) do
-      discovery_key = Hiveswarm.Crypto.hash("hive-discovery" <> pub_key)
+      discovery_key = Hive.MerkleTree.discovery_key(pub_key)
 
       DynamicSupervisor.start_child(
         Hive.CoreSupervisor,
@@ -51,7 +51,7 @@ defmodule Hive do
   """
   @spec reader(binary(), Path.t()) :: {:ok, pid()} | {:error, term()}
   def reader(public_key, path) do
-    discovery_key = Hiveswarm.Crypto.hash("hive-discovery" <> public_key)
+    discovery_key = Hive.MerkleTree.discovery_key(public_key)
 
     DynamicSupervisor.start_child(
       Hive.CoreSupervisor,
@@ -90,7 +90,7 @@ defmodule Hive do
   @doc "Discovery key derived from the public key (32 bytes)."
   @spec discovery_key(pid()) :: binary()
   def discovery_key(core) do
-    Hiveswarm.Crypto.hash("hive-discovery" <> Core.public_key(core))
+    Hive.MerkleTree.discovery_key(Core.public_key(core))
   end
 
   @doc "Look up a running Core pid by its discovery key. Prefers the core with the longest local prefix."

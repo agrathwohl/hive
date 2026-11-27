@@ -78,23 +78,23 @@ defmodule Hive.ProtocolTest do
       hash1 = :crypto.strong_rand_bytes(32)
       hash2 = :crypto.strong_rand_bytes(32)
       hash3 = :crypto.strong_rand_bytes(32)
-      nodes = [{0, hash1}, {2, hash2}, {1, hash3}]
+      nodes = [{0, 5, hash1}, {2, 7, hash2}, {1, 12, hash3}]
       msg = %Data{index: 3, block: <<1, 2, 3, 4>>, nodes: nodes}
       assert {:ok, ^msg} = msg |> Protocol.encode() |> Protocol.decode()
     end
 
     test "encode/decode round-trip with single node" do
       hash = :crypto.strong_rand_bytes(32)
-      msg = %Data{index: 0, block: <<"block data">>, nodes: [{0, hash}]}
+      msg = %Data{index: 0, block: <<"block data">>, nodes: [{0, 10, hash}]}
       assert {:ok, ^msg} = msg |> Protocol.encode() |> Protocol.decode()
     end
 
     test "flat_index is preserved per node" do
       hash = :crypto.strong_rand_bytes(32)
-      nodes = [{999, hash}]
+      nodes = [{999, 2 ** 40, hash}]
       msg = %Data{index: 5, block: <<>>, nodes: nodes}
       assert {:ok, decoded} = msg |> Protocol.encode() |> Protocol.decode()
-      assert [{999, ^hash}] = decoded.nodes
+      assert [{999, 1_099_511_627_776, ^hash}] = decoded.nodes
     end
   end
 

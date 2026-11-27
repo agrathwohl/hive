@@ -26,3 +26,6 @@ hive-*.tar
 /.omc/
 /.remember/
 /.elixir_ls/
+
+# Node dependencies for examples/hypercore.
+node_modules/

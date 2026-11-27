@@ -47,7 +47,7 @@ defmodule Hive.Protocol do
 
   defmodule Data do
     @moduledoc false
-    @type node_entry :: {non_neg_integer(), <<_::256>>}
+    @type node_entry :: {non_neg_integer(), non_neg_integer(), <<_::256>>}
     @type t :: %__MODULE__{index: non_neg_integer(), block: binary(), nodes: [node_entry()]}
     defstruct [:index, :block, nodes: []]
   end
@@ -89,7 +89,7 @@ defmodule Hive.Protocol do
 
     nodes_bin =
       nodes
-      |> Enum.map(fn {fi, hash} -> <<fi::64, hash::binary-size(32)>> end)
+      |> Enum.map(fn {fi, size, hash} -> <<fi::64, size::64, hash::binary-size(32)>> end)
       |> IO.iodata_to_binary()
 
     envelope(
@@ -158,12 +158,12 @@ defmodule Hive.Protocol do
   defp decode_nodes(_, 0, _acc), do: {:error, :invalid}
 
   defp decode_nodes(
-         <<flat_index::64, hash::binary-size(32), rest::binary>>,
+         <<flat_index::64, size::64, hash::binary-size(32), rest::binary>>,
          n,
          acc
        )
        when n > 0 do
-    decode_nodes(rest, n - 1, [{flat_index, hash} | acc])
+    decode_nodes(rest, n - 1, [{flat_index, size, hash} | acc])
   end
 
   defp decode_nodes(_, n, _) when n > 0, do: {:error, :invalid}

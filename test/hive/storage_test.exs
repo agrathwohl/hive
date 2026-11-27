@@ -33,7 +33,7 @@ defmodule Hive.StorageTest do
 
   defp make_nodes(block_index) do
     leaf_flat = 2 * block_index
-    [{leaf_flat, fake_node_hash()}]
+    [{leaf_flat, 1, fake_node_hash()}]
   end
 
   test "create writes key.pub and key.secret, opens file handles" do
@@ -129,12 +129,12 @@ defmodule Hive.StorageTest do
 
     hash0 = fake_node_hash()
     hash2 = fake_node_hash()
-    nodes = [{0, hash0}, {2, hash2}]
+    nodes = [{0, 4, hash0}, {2, 9, hash2}]
     head = fake_head(1)
     {:ok, st} = Storage.append_block(st, 0, "data", nodes, head)
 
-    assert {:ok, ^hash0} = Storage.get_node(st, 0)
-    assert {:ok, ^hash2} = Storage.get_node(st, 2)
+    assert {:ok, {4, ^hash0}} = Storage.get_node(st, 0)
+    assert {:ok, {9, ^hash2}} = Storage.get_node(st, 2)
     assert {:error, :missing} = Storage.get_node(st, 99)
 
     Storage.close(st)

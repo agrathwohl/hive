@@ -1,0 +1,9 @@
+{
+  "name": "hive-hypercore-bridge",
+  "private": true,
+  "description": "Local demo bridge between Hive logs and Hypercore 11",
+  "dependencies": {
+    "flat-tree": "1.13.0",
+    "hypercore": "11.40.5"
+  }
+}

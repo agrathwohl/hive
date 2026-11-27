@@ -112,7 +112,7 @@ defmodule Hive.Core do
     with {:ok, storage} <- Storage.create(path, key_pair) do
       get_node = make_get_node(storage)
       root_h = MerkleTree.root_hash(0, get_node)
-      head = MerkleTree.sign_head(0, root_h, key_pair.secret_key)
+      head = MerkleTree.sign_head(0, root_h, key_pair.public_key, key_pair.secret_key)
       :ok = Storage.put_head(storage, head)
 
       {:ok,
@@ -194,7 +194,7 @@ defmodule Hive.Core do
   end
 
   def handle_call(:info, _from, state) do
-    discovery_key = Hiveswarm.Crypto.hash("hive-discovery" <> state.public_key)
+    discovery_key = MerkleTree.discovery_key(state.public_key)
     head_len = if state.head, do: state.head.length, else: 0
 
     info = %{
@@ -303,8 +303,8 @@ defmodule Hive.Core do
   defp make_get_node(storage) do
     fn flat_index ->
       case Storage.get_node(storage, flat_index) do
-        {:ok, hash} -> hash
-        {:error, :missing} -> <<0::256>>
+        {:ok, node} -> node
+        {:error, :missing} -> {0, <<0::256>>}
       end
     end
   end
@@ -314,19 +314,18 @@ defmodule Hive.Core do
   defp do_append([block | rest], state) do
     index = state.length
     get_node = make_get_node(state.storage)
-    leaf_h = MerkleTree.leaf_hash(block)
-    nodes = MerkleTree.nodes_for_append(index, leaf_h, get_node)
+    nodes = MerkleTree.nodes_for_append(index, block, get_node)
     new_length = index + 1
 
     get_node_with_new = fn fi ->
-      case Enum.find(nodes, fn {f, _} -> f == fi end) do
-        {_, h} -> h
+      case List.keyfind(nodes, fi, 0) do
+        {_, size, hash} -> {size, hash}
         nil -> get_node.(fi)
       end
     end
 
     root_h = MerkleTree.root_hash(new_length, get_node_with_new)
-    head = MerkleTree.sign_head(new_length, root_h, state.secret_key)
+    head = MerkleTree.sign_head(new_length, root_h, state.public_key, state.secret_key)
 
     case Storage.append_block(state.storage, index, block, nodes, head) do
       {:ok, new_storage} ->

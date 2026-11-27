@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking:** the Merkle tree, keys, and signatures use Hypercore 11's scheme
+  (BLAKE2b, sized nodes, manifest-v1 key, `treeSignable`) instead of SHA-256.
+  Logs written by v0.1.0 are incompatible.
+- `Hive.Blake2b`: pure-Elixir 32-byte keyed BLAKE2b, equal to libsodium
+  `crypto_generichash`
+- `Hive.MerkleTree.key/1` and `discovery_key/1`: Hypercore key and discovery key
+- Storage `tree` records are 40 bytes (size + hash); DATA proof nodes carry size
+- `examples/hypercore`: Node.js bridge and demo that replicate Hive ⇄
+  `hypercore@11.40.5` in both directions
+
 ## v0.1.0
 
 Initial release.
