@@ -2,31 +2,14 @@ defmodule Hive.Swarm do
   @moduledoc """
   hiveswarm DHT integration for Hive.
 
-  Provides DHT-based peer discovery: announce a writer core's replication
-  endpoint into the Kademlia DHT so readers can find it and connect.
+  Provides BEP5-style multi-peer topic discovery: announce a writer core's
+  replication endpoint into the Kademlia DHT so readers can find it and
+  connect. Multiple peers may announce the same topic; `lookup/1` returns
+  all of them.
 
-  ## Endpoint encoding
-
-  The DHT key for a core's endpoint is:
-
-      endpoint_key = Hiveswarm.Crypto.hash("hive-ep" <> discovery_key)
-
-  The value is:
-
-      <<port::16, host_len::8, host::binary>>
-
-  PORT SOURCE: `Hive.Replication.Listener.port/0` — the Hive TCP listener's
-  actual bound port. Never the hiveswarm `:port` env (that is the DHT RPC
-  port, an unrelated socket).
-
-  ## Inherited limitation
-
-  hiveswarm DHT stores one value per key (last-writer-wins), so there is
-  one discoverable endpoint per log at a time.
+  Hiveswarm's own 15-minute reannounce loop keeps announcements alive —
+  Hive needs no separate timer.
   """
-
-  alias Hiveswarm.{Lookup, Store}
-  alias Hiveswarm.RPC.Client, as: RPCClient
 
   @doc """
   Hex-encoded discovery key used as the hiveswarm topic string.
@@ -40,191 +23,79 @@ defmodule Hive.Swarm do
     Base.encode16(dk, case: :lower)
   end
 
-  @doc "DHT key for the endpoint record."
-  def endpoint_key(dk) when is_binary(dk) do
-    Hiveswarm.Crypto.hash("hive-ep" <> dk)
-  end
-
   @doc """
   Announce a writer core's replication endpoint into the DHT.
 
-  - Joins the hiveswarm topic for the core's discovery key.
-  - Stores the endpoint record locally in `Hiveswarm.Store`.
-  - Best-effort replication to k=5 DHT peers (errors ignored).
-  - Starts a `Hive.Swarm.Announcer` under `Hive.AnnouncerSupervisor`
-    to re-announce every 30 minutes. Idempotent: if an announcer for
-    this discovery key is already running, it is left alone.
+  Calls `Hiveswarm.Discovery.announce/3` with the core's topic and the
+  Hive replication listener's bound port. Hiveswarm's 15-minute reannounce
+  loop handles refresh — no separate Hive timer is needed.
 
   Returns `:ok`.
   """
   def announce(core) when is_pid(core) do
     dk = Hive.discovery_key(core)
-    Hiveswarm.join(topic(dk))
-    do_put(dk)
-    start_announcer(dk)
 
-    :ok
+    Hiveswarm.Discovery.announce(Hiveswarm.Discovery, topic(dk),
+      port: Hive.Replication.Listener.port()
+    )
   end
 
   @doc """
   Remove a core's announcement from the DHT.
 
-  Stops the announcer GenServer and calls `Hiveswarm.leave/1`.
-  The local `Hiveswarm.Store` entry is left in place (it expires via TTL).
+  Calls `Hiveswarm.Discovery.unannounce/2`. Remote entries on other nodes
+  persist until their TTL (~45 min) expires.
   """
   def unannounce(core) when is_pid(core) do
     dk = Hive.discovery_key(core)
-    stop_announcer(dk)
-    Hiveswarm.leave(topic(dk))
-    :ok
+    Hiveswarm.Discovery.unannounce(Hiveswarm.Discovery, topic(dk))
   end
 
   @doc """
-  Look up the replication endpoint for a core or discovery key.
+  Look up replication endpoints for a core or discovery key.
 
-  Checks the local `Hiveswarm.Store` first; falls back to a DHT
-  `find_value` lookup.
-
-  Returns `{:ok, %{host: h, port: p}}` or `:not_found`.
+  Returns `{:ok, [%{node_id: _, host: _, port: _}]}` (one entry per
+  announcing peer) or `:not_found` when no peers are registered.
   """
   def lookup(core_or_dk) when is_pid(core_or_dk) do
     lookup(Hive.discovery_key(core_or_dk))
   end
 
   def lookup(dk) when is_binary(dk) do
-    ep_key = endpoint_key(dk)
-
-    case Store.get(Hiveswarm.Store, ep_key) do
-      {:ok, value} ->
-        decode_endpoint(value)
-
-      :not_found ->
-        dht_lookup(ep_key)
+    case Hiveswarm.Discovery.lookup(Hiveswarm.Discovery, topic(dk)) do
+      [] -> :not_found
+      peers -> {:ok, peers}
     end
   end
 
   @doc """
-  Connect a reader core to the writer's announced endpoint.
+  Connect a reader core to all announced writer endpoints.
 
-  Looks up the endpoint via the DHT, then calls `Hive.replicate/3`.
+  Looks up all endpoints via the DHT and fans out `Hive.replicate/3` to
+  every one of them. Returns `{:ok, [session_pid]}` (one pid per endpoint,
+  in spawn order) or `{:error, :not_found}` when no endpoints are known.
 
-  Returns `{:ok, session_pid}` or `{:error, :not_found | term}`.
+  Note: `Hive.replicate/3` returns `{:ok, pid}` the instant the Task is
+  spawned — it is not a liveness signal. Transport connect and handshake
+  run asynchronously inside the Task; a dead endpoint simply logs a warning
+  and the Task exits. Duplicate or self-sessions are harmless. Endpoints that
+  fail to start a session (e.g. the session supervisor is at capacity) are
+  skipped rather than crashing the fan-out.
   """
   def connect(core) when is_pid(core) do
     dk = Hive.discovery_key(core)
 
     case lookup(dk) do
-      {:ok, %{host: host, port: port}} ->
-        Hive.replicate(core, host, port)
+      {:ok, peers} ->
+        pids =
+          for %{host: host, port: port} <- peers,
+              {:ok, pid} <- [Hive.replicate(core, host, port)],
+              do: pid
+
+        {:ok, pids}
 
       :not_found ->
         {:error, :not_found}
-    end
-  end
-
-  @doc false
-  def do_put(dk) do
-    ep_key = endpoint_key(dk)
-    ep_value = encode_endpoint()
-    Store.put(Hiveswarm.Store, ep_key, ep_value)
-    do_remote_store(ep_key, ep_value)
-    :ok
-  end
-
-  defp encode_endpoint do
-    port = Hive.Replication.Listener.port()
-    host = Application.get_env(:hiveswarm, :host, "127.0.0.1")
-    host_bin = to_string(host)
-    host_len = byte_size(host_bin)
-    <<port::16, host_len::8, host_bin::binary>>
-  end
-
-  defp decode_endpoint(<<port::16, host_len::8, host::binary-size(host_len)>>) do
-    {:ok, %{host: host, port: port}}
-  end
-
-  defp decode_endpoint(_), do: :not_found
-
-  defp dht_lookup(ep_key) do
-    transport = Application.get_env(:hiveswarm, :actual_transport)
-    own_id = Application.get_env(:hiveswarm, :own_id)
-    own_port = Application.get_env(:hiveswarm, :port, 0)
-    rt = Hiveswarm.RoutingTable
-
-    case Lookup.find_value(transport, own_id, own_port, rt, ep_key, k: 20, timeout: 5_000) do
-      {:found, value} ->
-        decode_endpoint(value)
-
-      {:ok, {:contacts, _}} ->
-        :not_found
-
-      _ ->
-        :not_found
-    end
-  end
-
-  defp do_remote_store(key, value) do
-    transport = Application.get_env(:hiveswarm, :actual_transport)
-    own_id = Application.get_env(:hiveswarm, :own_id)
-    own_port = Application.get_env(:hiveswarm, :port, 0)
-    rt = Hiveswarm.RoutingTable
-
-    case Lookup.find_node(transport, own_id, own_port, rt, key, k: 5, timeout: 3_000) do
-      {:ok, contacts} ->
-        for c <- contacts, c.token != nil and c.token != <<>> do
-          peer = %{host: c.host, port: c.port}
-
-          RPCClient.store(
-            transport,
-            own_id,
-            own_port,
-            peer,
-            key,
-            value,
-            c.token,
-            timeout: 3_000
-          )
-        end
-
-      _ ->
-        :ok
-    end
-
-    :ok
-  end
-
-  defp announcer_name(dk) do
-    :"hive_swarm_announcer_#{Base.encode16(dk, case: :lower)}"
-  end
-
-  defp start_announcer(dk) do
-    name = announcer_name(dk)
-
-    case Process.whereis(name) do
-      pid when is_pid(pid) ->
-        :ok
-
-      nil ->
-        spec = %{
-          id: name,
-          start: {Hive.Swarm.Announcer, :start_link, [[discovery_key: dk, name: name]]},
-          restart: :temporary
-        }
-
-        case DynamicSupervisor.start_child(Hive.AnnouncerSupervisor, spec) do
-          {:ok, _pid} -> :ok
-          {:error, {:already_started, _pid}} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
-    end
-  end
-
-  defp stop_announcer(dk) do
-    name = announcer_name(dk)
-
-    case Process.whereis(name) do
-      nil -> :ok
-      pid -> DynamicSupervisor.terminate_child(Hive.AnnouncerSupervisor, pid)
     end
   end
 end

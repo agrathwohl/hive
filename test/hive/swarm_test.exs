@@ -28,7 +28,7 @@ defmodule Hive.SwarmTest do
     end
   end
 
-  test "announce stores endpoint; lookup returns correct host and port" do
+  test "announce stores endpoint; lookup returns list including correct host and port" do
     dir = tmp_dir()
     on_exit(fn -> File.rm_rf(dir) end)
 
@@ -38,9 +38,13 @@ defmodule Hive.SwarmTest do
     :ok = Hive.announce(writer)
 
     dk = Hive.discovery_key(writer)
+    topic = Hive.Swarm.topic(dk)
     expected_port = Hive.Replication.Listener.port()
 
-    assert {:ok, %{host: "127.0.0.1", port: ^expected_port}} = Hive.Swarm.lookup(dk)
+    assert topic in Hiveswarm.Discovery.announced_topics()
+
+    assert {:ok, peers} = Hive.Swarm.lookup(dk)
+    assert Enum.any?(peers, fn p -> p.host == "127.0.0.1" and p.port == expected_port end)
   end
 
   test "connect replicates blocks from writer to reader via DHT lookup" do
@@ -53,7 +57,6 @@ defmodule Hive.SwarmTest do
     end)
 
     {:ok, writer} = Hive.create(writer_dir)
-
     on_exit(fn -> if Process.alive?(writer), do: Hive.close(writer) end)
 
     blocks = for i <- 1..5, do: "swarm-block-#{i}"
@@ -65,7 +68,7 @@ defmodule Hive.SwarmTest do
     {:ok, reader} = Hive.reader(pub, reader_dir)
     on_exit(fn -> if Process.alive?(reader), do: Hive.close(reader) end)
 
-    {:ok, _session} = Hive.connect(reader)
+    {:ok, _sessions} = Hive.connect(reader)
 
     assert await_length(reader, 5)
 
@@ -76,7 +79,7 @@ defmodule Hive.SwarmTest do
     end
   end
 
-  test "unannounce stops the announcer (lookup still returns from local store)" do
+  test "unannounce removes topic from announced_topics" do
     dir = tmp_dir()
     on_exit(fn -> File.rm_rf(dir) end)
 
@@ -86,17 +89,36 @@ defmodule Hive.SwarmTest do
     :ok = Hive.announce(writer)
 
     dk = Hive.discovery_key(writer)
-    announcer_name = :"hive_swarm_announcer_#{Base.encode16(dk, case: :lower)}"
+    topic = Hive.Swarm.topic(dk)
 
-    assert is_pid(Process.whereis(announcer_name))
+    assert topic in Hiveswarm.Discovery.announced_topics()
 
     :ok = Hive.unannounce(writer)
 
-    assert Process.whereis(announcer_name) == nil
+    refute topic in Hiveswarm.Discovery.announced_topics()
   end
 
   test "lookup of unknown discovery key returns :not_found" do
     unknown_dk = :crypto.strong_rand_bytes(32)
+    assert :not_found = Hive.Swarm.lookup(unknown_dk)
+  end
+
+  test "connect with unknown discovery key returns {:error, :not_found}" do
+    unknown_dk = :crypto.strong_rand_bytes(32)
+    dir = tmp_dir()
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    {:ok, writer} = Hive.create(dir)
+    pub = Hive.public_key(writer)
+    Hive.close(writer)
+
+    reader_dir = tmp_dir()
+    on_exit(fn -> File.rm_rf(reader_dir) end)
+
+    {:ok, reader} = Hive.reader(pub, reader_dir)
+    on_exit(fn -> if Process.alive?(reader), do: Hive.close(reader) end)
+
+    assert {:error, :not_found} = Hive.connect(reader)
     assert :not_found = Hive.Swarm.lookup(unknown_dk)
   end
 end

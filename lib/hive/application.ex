@@ -2,8 +2,8 @@ defmodule Hive.Application do
   @moduledoc """
   OTP application for Hive.
 
-  Supervises the core registry, per-log core processes, replication
-  sessions, and swarm announcers.
+  Supervises the core registry, per-log core processes, and replication
+  sessions.
   """
 
   use Application
@@ -15,7 +15,6 @@ defmodule Hive.Application do
       {DynamicSupervisor, name: Hive.CoreSupervisor, strategy: :one_for_one},
       {DynamicSupervisor,
        name: Hive.SessionSupervisor, strategy: :one_for_one, max_children: 256},
-      {DynamicSupervisor, name: Hive.AnnouncerSupervisor, strategy: :one_for_one},
       Hive.Replication.Listener
     ]
 

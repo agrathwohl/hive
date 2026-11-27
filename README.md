@@ -30,8 +30,9 @@ Hypercore 11, so a Hive log and a Hypercore verify each other's data — see
   re-seed other readers)
 - **Encrypted transport by default** — `Hiveswarm.Transport.TcpNoise`
   (X25519 + ChaCha20-Poly1305)
-- **DHT discovery** — announce and find replication endpoints through the
-  hiveswarm Kademlia DHT with periodic re-announcement
+- **DHT discovery** — BEP5-style multi-endpoint topic discovery: multiple
+  peers can announce the same log; `lookup/1` returns all of them;
+  hiveswarm handles the 15-minute reannounce loop automatically
 
 ## Architecture
 
@@ -40,7 +41,6 @@ Hive.Application (Supervisor)
 ├── Hive.Registry                (cores by {discovery_key, path})
 ├── Hive.CoreSupervisor          (DynamicSupervisor for Hive.Core)
 ├── Hive.SessionSupervisor       (DynamicSupervisor for replication sessions)
-├── Hive.AnnouncerSupervisor     (DynamicSupervisor for DHT announcers)
 └── Hive.Replication.Listener    (accept loop for inbound replication)
 ```
 
@@ -55,8 +55,7 @@ Hive.Application (Supervisor)
 | `Hive.Protocol` | Binary codec: OPEN, HEAD, REQUEST, DATA, ERROR |
 | `Hive.Replication` | Symmetric session loop: sync, retry, live head updates |
 | `Hive.Replication.Listener` | Inbound accept loop (Task per connection) |
-| `Hive.Swarm` | DHT announce/lookup/connect via hiveswarm |
-| `Hive.Swarm.Announcer` | Per-log 30-minute re-announcement |
+| `Hive.Swarm` | BEP5-style multi-peer DHT announce/lookup/connect via hiveswarm |
 
 ## Quick Start
 
@@ -90,9 +89,9 @@ Replication without the DHT (direct endpoint):
 ```
 
 ## How Verification Works
+
 `H` is 32-byte BLAKE2b (`Hive.Blake2b`) and integers are little-endian,
 exactly as in Hypercore 11 (`hypercore-crypto`, `hypercore/lib/caps.js`).
-
 
 - Block `i` hashes to leaf `2i` of a flat tree:
   `leaf = H(<<0x00, size::64, block>>)`. Every node also carries `size`, the
@@ -130,6 +129,7 @@ hash`), ERROR (0x05, code + message;
 side may request, serve, or push heads. Frames over 2 MiB are rejected
 (inbound also at the socket level via `packet_size`); blocks are capped at
 1 MiB. Replication sessions — inbound and outbound combined — run under a
+supervisor capped at 256 concurrent sessions.
 
 ## Hypercore Compatibility
 
@@ -219,7 +219,6 @@ Limits:
   use.
 - `Hive.Blake2b` is pure Elixir: about 100 µs per single-block hash on OTP 28,
   much slower than a native hash.
-supervisor capped at 256 concurrent sessions.
 
 ## Configuration
 
@@ -228,10 +227,10 @@ supervisor capped at 256 concurrent sessions.
 | `:port` | `0` | Replication listener port (0 = ephemeral; `Hive.Replication.Listener.port/0` returns the bound port) |
 | `:transport` | `Hiveswarm.Transport.TcpNoise` | Any `Hiveswarm.Transport` implementation |
 
-DHT announcements store the endpoint under `H("hive-ep" <> discovery_key)`
-and join the topic `Base.encode16(discovery_key, case: :lower)`; the announced
-host comes from hiveswarm's `:host` config (default `"127.0.0.1"` — set it to
-your reachable address for cross-node discovery).
+DHT announcements use the topic `Base.encode16(discovery_key, case: :lower)`
+via `Hiveswarm.Discovery`; the announced host comes from hiveswarm's `:host`
+config (default `"127.0.0.1"` — set it to your reachable address for
+cross-node discovery).
 
 ## Limitations
 
@@ -240,8 +239,7 @@ your reachable address for cross-node discovery).
   sparse sync is possible at the wire level, but the built-in sync strategy
   requests blocks in order, one in flight per session.
 - One log per replication connection (no multiplexing).
-- DHT discovery inherits hiveswarm's one-value-per-key limitation: only one
-  endpoint per log is discoverable at a time (last announcer wins).
+- Topic entries expire ~45 min after a peer stops re-announcing (hiveswarm TTL).
 - `Hiveswarm.Transport.TcpNoise` performs an ephemeral-only X25519 handshake
   (no static-key authentication — see hiveswarm's own docs); transport
   encryption does not authenticate peers. Log integrity never depends on the

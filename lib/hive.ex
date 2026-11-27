@@ -123,12 +123,25 @@ defmodule Hive do
   @spec unannounce(pid()) :: :ok
   def unannounce(core), do: Hive.Swarm.unannounce(core)
 
-  @doc "Look up a replication endpoint by core pid or discovery key binary."
+  @doc """
+  Look up replication endpoints by core pid or discovery key binary.
+
+  Returns `{:ok, [%{node_id: _, host: _, port: _}]}` — one entry per
+  announcing peer — or `:not_found` when no peers are registered for this
+  discovery key.
+  """
   @spec lookup(pid() | binary()) ::
-          {:ok, %{host: String.t(), port: non_neg_integer()}} | :not_found
+          {:ok, [%{node_id: binary(), host: String.t(), port: non_neg_integer()}]}
+          | :not_found
   def lookup(core_or_dk), do: Hive.Swarm.lookup(core_or_dk)
 
-  @doc "Connect a reader core to the writer's announced endpoint via the DHT."
-  @spec connect(pid()) :: {:ok, pid()} | {:error, :not_found | term()}
+  @doc """
+  Connect a reader core to all writer endpoints announced in the DHT.
+
+  Fans out `Hive.replicate/3` to every discovered endpoint and returns
+  `{:ok, [session_pid]}`. Returns `{:error, :not_found}` when no endpoints
+  are known for this core's discovery key.
+  """
+  @spec connect(pid()) :: {:ok, [pid()]} | {:error, :not_found}
   def connect(core), do: Hive.Swarm.connect(core)
 end

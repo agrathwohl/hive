@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0
 
 - **Breaking:** the Merkle tree, keys, and signatures use Hypercore 11's scheme
   (BLAKE2b, sized nodes, manifest-v1 key, `treeSignable`) instead of SHA-256.
@@ -11,6 +11,12 @@
 - Storage `tree` records are 40 bytes (size + hash); DATA proof nodes carry size
 - `examples/hypercore`: Node.js bridge and demo that replicate Hive ⇄
   `hypercore@11.40.5` in both directions
+- **Breaking:** DHT discovery uses hiveswarm v0.2.0's BEP5-style per-topic
+  peer sets: `announce/1` registers the Hive replication port under a
+  hex-encoded discovery-key topic; `lookup/1` returns all announcing peers
+  (`{:ok, [endpoint]}`); `connect/1` fans out replication sessions to every
+  discovered endpoint (`{:ok, [pid]}`); hiveswarm's 15-minute reannounce loop
+  replaces `Hive.Swarm.Announcer`. Requires hiveswarm v0.2.0.
 
 ## v0.1.0
 
